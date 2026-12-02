@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import httpx
 import pytest
@@ -29,9 +29,9 @@ def provider(monkeypatch):
 
 
 def test_stream_entrega_os_pedacos_na_ordem(provider):
-    calls = provider(lambda req, p: httpx.Response(200, text=sse("Reserva ", "de ", "emergência."), headers={"content-type": "text/event-stream"}))
-    assert "".join(finbot.stream([{"role": "user", "content": "oi"}])) == "Reserva de emergência."
-    assert calls[0]["stream"] is True and calls[0]["model"] == "rapido" and calls[0]["max_tokens"] <= 800
+    calls = provider(lambda req, p: httpx.Response(200, text=sse("Reserva ", "de ", "emergÃªncia."), headers={"content-type": "text/event-stream"}))
+    assert "".join(finbot.stream([{"role": "user", "content": "oi"}])) == "Reserva de emergÃªncia."
+    assert calls[0]["stream"] is True and calls[0]["model"] == "rapido" and calls[0]["max_tokens"] >= 1500
 
 
 def test_troca_de_modelo_quando_o_primeiro_falha(provider):
@@ -55,10 +55,10 @@ def test_erro_amigavel_quando_nada_responde(provider):
 
 
 def test_cache_responde_pergunta_repetida():
-    finbot.cache_put("O que é Tesouro Direto?", "Tesouro Direto é um programa do governo para investir em títulos públicos.")
+    finbot.cache_put("O que Ã© Tesouro Direto?", "Tesouro Direto Ã© um programa do governo para investir em tÃ­tulos pÃºblicos.")
     assert finbot.cache_get("o que e tesouro direto") .startswith("Tesouro Direto")
 
 
 def test_prompt_restringe_a_financas():
     p = finbot.SYSTEM_PROMPT
-    assert "FORA DO TEMA" in p and "só ajuda com finanças" in p
+    assert "FORA DO TEMA" in p and "sÃ³ ajuda com finanÃ§as" in p
