@@ -465,3 +465,8 @@ html.a11y-motion .tour,html.a11y-motion .tour-card.in,html.a11y-motion .tour.out
 .reminder-item.kind-security{border-left:4px solid var(--red)}
 .reminder-tag{color:var(--yellow);font-weight:800}.reminder-tag.sec{color:var(--red)}
 .reminder-help{margin:8px 0 0;font-size:13px;color:var(--muted)}.reminder-help a{color:var(--green);font-weight:700}
+
+/* FinBot escrevendo em tempo real */
+.bubble.streaming::after{content:"";display:inline-block;width:7px;height:1em;margin-left:2px;vertical-align:-2px;background:var(--green);border-radius:2px;animation:caret 1s steps(2,start) infinite}
+@keyframes caret{to{visibility:hidden}}
+html.a11y-motion .bubble.streaming::after{animation:none}

@@ -663,6 +663,39 @@ $("#convSearch").oninput=loadConversations;$("#conversationList").onclick=async 
 $("#newConversation").onclick=async()=>{const r=await api("/api/ai/conversations",{method:"POST"});state.currentConversation=r.id;$("#messages").innerHTML='<div class="bubble assistant">Nova conversa iniciada. O que você quer entender hoje?</div>';loadConversations()};
 async function loadConversation(cid){const r=await api("/api/ai/conversations/"+cid);$("#messages").innerHTML=r.messages.map(m=>`<div class="bubble ${m.role}">${esc(m.content)}</div>`).join("")||'<div class="bubble assistant">Conversa vazia. Envie sua primeira mensagem.</div>';$("#messages").scrollTop=$("#messages").scrollHeight}
 async function ensureConversation(){if(state.currentConversation)return state.currentConversation;const r=await api("/api/ai/conversations",{method:"POST"});state.currentConversation=r.id;return r.id}
+// Resposta em tempo real: o texto aparece enquanto a IA escreve (Server-Sent Events via fetch).
+async function streamChat(cid,text,key){
+  let r;
+  try{r=await fetch(`/api/ai/conversations/${cid}/stream`,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({content:text,request_key:key})})}
+  catch{throw new Error("Sem conexão com o servidor. Verifique sua internet e tente novamente.")}
+  const ct=r.headers.get("content-type")||"";
+  if(!ct.includes("text/event-stream")){                       // erro, ou resposta já existente (repetição)
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"A IA não respondeu. Tente novamente.");
+    $("#thinking")?.remove();
+    if(j.assistant_message)$("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant">${esc(j.assistant_message.content)}</div>`);
+    $("#messages").scrollTop=$("#messages").scrollHeight;return;
+  }
+  const box=$("#messages");let bubble=null,buf="",pending=false;
+  const paint=()=>{pending=false;const near=box.scrollHeight-box.scrollTop-box.clientHeight<120;if(near)box.scrollTop=box.scrollHeight};
+  const reader=r.body.getReader(),dec=new TextDecoder();let failed=null;
+  for(;;){
+    const {value,done}=await reader.read();if(done)break;
+    buf+=dec.decode(value,{stream:true});let i;
+    while((i=buf.indexOf("\n\n"))>=0){
+      const raw=buf.slice(0,i);buf=buf.slice(i+2);
+      const ev=(raw.match(/^event: (.*)$/m)||[])[1],dl=(raw.match(/^data: (.*)$/m)||[])[1];if(!dl)continue;
+      let d;try{d=JSON.parse(dl)}catch{continue}
+      if(ev==="t"){
+        if(!bubble){$("#thinking")?.remove();box.insertAdjacentHTML("beforeend",`<div class="bubble assistant streaming" aria-live="polite"></div>`);bubble=box.lastElementChild}
+        bubble.textContent+=d.t;if(!pending){pending=true;requestAnimationFrame(paint)}
+      }else if(ev==="error"){failed=d.detail}
+    }
+  }
+  bubble?.classList.remove("streaming");
+  if(failed&&!bubble)throw new Error(failed);
+  if(failed)toast(failed,false);
+}
 async function sendChat(text,requestKey=null,renderUser=true){
   text=(text||$("#chatInput").value).trim();if(!text)return;
   const cid=await ensureConversation(),key=requestKey||uuid();
@@ -671,13 +704,10 @@ async function sendChat(text,requestKey=null,renderUser=true){
     $("#messages").insertAdjacentHTML("beforeend",`<div class="bubble user">${esc(text)}</div>`);
   }
   $("#thinking")?.remove();
-  $("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant" id="thinking">Processando…</div>`);
+  $("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant" id="thinking">FinBot está escrevendo…</div>`);
   $("#messages").scrollTop=$("#messages").scrollHeight;$("#sendMessage").disabled=true;
   try{
-    const r=await api(`/api/ai/conversations/${cid}/messages`,{method:"POST",body:{content:text,request_key:key}});
-    $("#thinking")?.remove();
-    if(r.assistant_message)$("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant">${esc(r.assistant_message.content)}</div>`);
-    $("#messages").scrollTop=$("#messages").scrollHeight;
+    await streamChat(cid,text,key);
     loadConversations();
   }catch(e){
     const t=$("#thinking");

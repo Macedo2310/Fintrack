@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -23,10 +24,11 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 
+import finbot
 import moderation
 import teacher_templates
 import app as legacy  # reaproveita validações, IA, e-mail e conteúdo estático da 0.6.x (sem usar o SQLite)
@@ -888,17 +890,10 @@ def ai_status(request: Request):
             "model": legacy.openai_model() if os.getenv("OPENAI_API_KEY") else ((os.getenv("AI_MODEL") or "").split(",")[0].strip() or None)}
 
 
-SYSTEM_PROMPT = """Você é o FinBot, assistente de educação e organização financeira do FinTrack.
-Responda em português brasileiro, de forma clara, prática e adequada a estudantes e professores.
-Nunca peça senhas bancárias, códigos de autenticação ou credenciais. Nunca faça transferências nem afirme que movimentou dinheiro.
-Não acesse nem invente dados de outros usuários. Não invente renda, hábitos, transações ou metas.
-Quando houver dados observados, separe claramente o que veio dos registros do usuário do que é sugestão educativa.
-Sobre investimentos, explique riscos, liquidez e incerteza; nunca prometa lucro ou retorno garantido.
-Você pode orientar e explicar, mas alterações financeiras exigem ações explícitas do usuário na interface."""
+SYSTEM_PROMPT = finbot.SYSTEM_PROMPT
 
 
-@app.post("/api/ai/conversations/{cid}/messages")
-def message_send(cid: str, b: MessageIn, request: Request):
+def _chat_prepare(cid: str, b: MessageIn, request: Request) -> dict:
     s = session(request)
     rate_limit("ai-message:" + s.uid, 30, 3600)
     conv = one(sb.select("ai_conversations", s.token, id=f"eq.{cid}", select="id,title"))  # prova de posse (RLS)
@@ -908,32 +903,99 @@ def message_send(cid: str, b: MessageIn, request: Request):
     if old and (old[0]["content"] != text or old[0]["conversation_id"] != cid):
         raise HTTPException(409, "Esta tentativa já foi usada para outra mensagem.")
     answered = sb.select("ai_messages", s.token, request_key=f"eq.{assistant_key}", conversation_id=f"eq.{cid}", select="*")
+    ctx = {"s": s, "cid": cid, "conv": conv, "text": text, "key": assistant_key, "answered": answered[0] if answered else None}
     if answered:
-        return {"duplicate": True, "assistant_message": answered[0]}
+        return ctx
     if not old:
         sb.insert("ai_messages", {"conversation_id": cid, "user_id": s.uid, "content": text, "request_key": b.request_key}, s.token)
-    hist = sb.select("ai_messages", s.token, conversation_id=f"eq.{cid}", select="role,content", order="created_at.desc", limit="20")[::-1]
+    # Histórico curto: menos texto para a IA ler = resposta mais rápida.
+    ctx["hist"] = sb.select("ai_messages", s.token, conversation_id=f"eq.{cid}", select="role,content", order="created_at.desc", limit="12")[::-1]
+    ctx["first_turn"] = len(ctx["hist"]) <= 1
+    return ctx
+
+
+def _answer_chunks(ctx: dict):
+    """Pedaços da resposta. O primeiro já vem pronto, então erros viram respostas HTTP normais."""
+    text = ctx["text"]
     if moderation.self_harm(text):          # sofrimento intenso: acolhe e indica ajuda, sem depender da IA
-        answer = moderation.SUPPORT_REPLY
-    else:
-        if not legacy.ai_ready():
-            raise HTTPException(503, "A IA ainda não está configurada no servidor. Sua mensagem foi salva.")
+        return iter([moderation.SUPPORT_REPLY])
+    if ctx["first_turn"] and (hit := finbot.cache_get(text)):
+        return iter([hit])                  # pergunta repetida (ex.: sugestões prontas): resposta imediata
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}] + ctx["hist"]
+    if finbot.ready():
+        gen = finbot.stream(msgs)
         try:
-            answer = legacy.call_ai([{"role": "system", "content": SYSTEM_PROMPT}] + hist)
+            first = next(gen)
+        except StopIteration:
+            raise HTTPException(502, "A IA não respondeu. Tente novamente.")
+        except RuntimeError as e:
+            raise HTTPException(502, str(e))
+        return itertools.chain([first], gen)
+    if legacy.ai_ready():
+        try:
+            return iter([legacy.call_ai(msgs)])
         except RuntimeError as e:
             raise HTTPException(502, str(e))
         except Exception:
             raise HTTPException(502, "A IA não respondeu. Tente novamente.")
+    raise HTTPException(503, "A IA ainda não está configurada no servidor. Sua mensagem foi salva.")
+
+
+def _chat_save(ctx: dict, answer: str) -> dict:
+    s = ctx["s"]
     try:
-        msg = sb.insert("ai_messages", {"conversation_id": cid, "user_id": s.uid, "role": "assistant", "content": answer,
-                                        "request_key": assistant_key}, service=True)[0]   # posse já provada acima
+        msg = sb.insert("ai_messages", {"conversation_id": ctx["cid"], "user_id": s.uid, "role": "assistant", "content": answer,
+                                        "request_key": ctx["key"]}, service=True)[0]   # posse já provada acima
     except SupabaseError as e:
         if e.code == "23505":
-            return {"duplicate": True, "assistant_message": one(sb.select("ai_messages", s.token, request_key=f"eq.{assistant_key}", select="*"))}
+            return one(sb.select("ai_messages", s.token, request_key=f"eq.{ctx['key']}", select="*"))
         raise
-    if conv["title"] == "Nova conversa":
-        sb.update("ai_conversations", {"title": text[:60]}, s.token, id=f"eq.{cid}")
-    return {"assistant_message": {k: msg[k] for k in ("id", "role", "content", "request_key", "created_at")}}
+    if ctx["conv"]["title"] == "Nova conversa":
+        sb.update("ai_conversations", {"title": ctx["text"][:60]}, s.token, id=f"eq.{ctx['cid']}")
+    if ctx["first_turn"] and not moderation.self_harm(ctx["text"]):
+        finbot.cache_put(ctx["text"], answer)
+    return {k: msg[k] for k in ("id", "role", "content", "request_key", "created_at")}
+
+
+@app.post("/api/ai/conversations/{cid}/messages")
+def message_send(cid: str, b: MessageIn, request: Request):
+    ctx = _chat_prepare(cid, b, request)
+    if ctx["answered"]:
+        return {"duplicate": True, "assistant_message": ctx["answered"]}
+    answer = "".join(_answer_chunks(ctx)).strip()
+    return {"assistant_message": _chat_save(ctx, answer)}
+
+
+@app.post("/api/ai/conversations/{cid}/stream")
+def message_stream(cid: str, b: MessageIn, request: Request):
+    """Mesma conversa, mas a resposta chega aos pedaços (Server-Sent Events) enquanto a IA escreve."""
+    ctx = _chat_prepare(cid, b, request)
+    if ctx["answered"]:
+        return {"duplicate": True, "assistant_message": ctx["answered"]}
+    chunks = _answer_chunks(ctx)
+    def sse(event, data):
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def body():
+        parts = []
+        try:
+            for c in chunks:
+                parts.append(c)
+                yield sse("t", {"t": c})
+        except Exception as e:                       # caiu no meio: guarda o que veio e avisa
+            logger.warning("Resposta da IA interrompida: %s", type(e).__name__)
+            if not parts:
+                yield sse("error", {"detail": "A resposta foi interrompida. Tente novamente."})
+                return
+            parts.append("\n\n(Resposta interrompida. Envie de novo para completar.)")
+        try:
+            yield sse("done", {"assistant_message": _chat_save(ctx, "".join(parts).strip())})
+        except Exception:
+            logger.exception("Falha ao salvar a resposta da IA")
+            yield sse("error", {"detail": "A resposta foi exibida, mas não foi salva no histórico."})
+
+    return StreamingResponse(body(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/ai/analyze-spending")
