@@ -661,8 +661,10 @@ async function loadConversations(){
 function renderConversations(items){const q=$("#convSearch").value.toLowerCase();$("#conversationList").innerHTML=items.filter(x=>x.title.toLowerCase().includes(q)).map(x=>`<div style="display:grid;grid-template-columns:1fr auto auto;gap:4px;align-items:center;margin-bottom:4px"><button class="conv ${x.id===state.currentConversation?"active":""}" data-cid="${x.id}">${esc(x.title)}<div style="font-size:10px">${new Date(x.updated_at).toLocaleDateString("pt-BR")}</div></button><button class="btn small ghost" data-cren="${x.id}" title="Renomear">✎</button><button class="btn small ghost danger" data-cdel="${x.id}" title="Excluir">×</button></div>`).join("")}
 $("#convSearch").oninput=loadConversations;$("#conversationList").onclick=async e=>{const b=e.target.closest("[data-cid]");if(b){state.currentConversation=b.dataset.cid;loadConversation(b.dataset.cid);loadConversations();return}const rid=e.target.closest("[data-cren]")?.dataset.cren;if(rid){const title=prompt("Novo título da conversa:");if(title){await api("/api/ai/conversations/"+rid,{method:"PATCH",body:{title}});toast("Conversa renomeada.");loadConversations()}return}const did=e.target.closest("[data-cdel]")?.dataset.cdel;if(did&&confirm("Excluir esta conversa?")){await api("/api/ai/conversations/"+did,{method:"DELETE"});if(state.currentConversation===did){state.currentConversation=null;$("#messages").innerHTML='<div class="bubble assistant">Conversa excluída. Crie ou abra outra conversa.</div>'}toast("Conversa excluída.");loadConversations()}};
 $("#newConversation").onclick=async()=>{const r=await api("/api/ai/conversations",{method:"POST"});state.currentConversation=r.id;$("#messages").innerHTML='<div class="bubble assistant">Nova conversa iniciada. O que você quer entender hoje?</div>';loadConversations()};
-async function loadConversation(cid){const r=await api("/api/ai/conversations/"+cid);$("#messages").innerHTML=r.messages.map(m=>`<div class="bubble ${m.role}">${esc(m.content)}</div>`).join("")||'<div class="bubble assistant">Conversa vazia. Envie sua primeira mensagem.</div>';$("#messages").scrollTop=$("#messages").scrollHeight}
+async function loadConversation(cid){const r=await api("/api/ai/conversations/"+cid);$("#messages").innerHTML=r.messages.map(m=>`<div class="bubble ${m.role}">${m.role==="assistant"?fmtAI(m.content):esc(m.content)}</div>`).join("")||'<div class="bubble assistant">Conversa vazia. Envie sua primeira mensagem.</div>';$("#messages").scrollTop=$("#messages").scrollHeight}
 async function ensureConversation(){if(state.currentConversation)return state.currentConversation;const r=await api("/api/ai/conversations",{method:"POST"});state.currentConversation=r.id;return r.id}
+// Formata o texto da IA com segurança: escapa tudo e só então aplica negrito e marcadores de lista.
+function fmtAI(t){return esc(t).replace(/\*\*(.+?)\*\*/g,"<b>$1</b>").replace(/^[ 	]*[*-][ 	]+/gm,"• ").replace(/^#{1,4}[ 	]+(.+)$/gm,"<b>$1</b>")}
 // Resposta em tempo real: o texto aparece enquanto a IA escreve (Server-Sent Events via fetch).
 async function streamChat(cid,text,key){
   let r;
@@ -673,7 +675,7 @@ async function streamChat(cid,text,key){
     const j=await r.json().catch(()=>({}));
     if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"A IA não respondeu. Tente novamente.");
     $("#thinking")?.remove();
-    if(j.assistant_message)$("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant">${esc(j.assistant_message.content)}</div>`);
+    if(j.assistant_message)$("#messages").insertAdjacentHTML("beforeend",`<div class="bubble assistant">${fmtAI(j.assistant_message.content)}</div>`);
     $("#messages").scrollTop=$("#messages").scrollHeight;return;
   }
   const box=$("#messages");let bubble=null,buf="",pending=false;
@@ -688,11 +690,11 @@ async function streamChat(cid,text,key){
       let d;try{d=JSON.parse(dl)}catch{continue}
       if(ev==="t"){
         if(!bubble){$("#thinking")?.remove();box.insertAdjacentHTML("beforeend",`<div class="bubble assistant streaming" aria-live="polite"></div>`);bubble=box.lastElementChild}
-        bubble.textContent+=d.t;if(!pending){pending=true;requestAnimationFrame(paint)}
+        bubble.dataset.raw=(bubble.dataset.raw||"")+d.t;if(!pending){pending=true;requestAnimationFrame(()=>{bubble.innerHTML=fmtAI(bubble.dataset.raw);paint()})}
       }else if(ev==="error"){failed=d.detail}
     }
   }
-  bubble?.classList.remove("streaming");
+  if(bubble){bubble.innerHTML=fmtAI(bubble.dataset.raw||"");bubble.classList.remove("streaming")}
   if(failed&&!bubble)throw new Error(failed);
   if(failed)toast(failed,false);
 }
